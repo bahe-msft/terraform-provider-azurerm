@@ -30,13 +30,29 @@ type ResourceManagerAccount struct {
 	RegisteredResourceProviders      resourceproviders.ResourceProviders
 }
 
+func isServicePrincipal(tokenClaims *claims.Claims) bool {
+	switch strings.ToLower(tokenClaims.IdType) {
+	case "app":
+		return true
+	case "user":
+		return false
+	default:
+		// Some token versions omit idtyp. Preserve the existing scope-based
+		// detection as a compatibility fallback for those tokens.
+		return !strings.Contains(strings.ToLower(tokenClaims.Scopes), "openid")
+	}
+}
+
 func NewResourceManagerAccount(ctx context.Context, config auth.Credentials, subscriptionId string, registeredResourceProviders resourceproviders.ResourceProviders) (*ResourceManagerAccount, error) {
-	authorizer, err := auth.NewAuthorizerFromCredentials(ctx, config, config.Environment.MicrosoftGraph)
+	// Use the Resource Manager token for account discovery. ARM tokens contain
+	// the appid, oid, and tid claims needed below and do not require an
+	// additional Microsoft Graph login merely to inspect those claims.
+	authorizer, err := auth.NewAuthorizerFromCredentials(ctx, config, config.Environment.ResourceManager)
 	if err != nil {
-		return nil, fmt.Errorf("unable to build authorizer for Microsoft Graph API: %+v", err)
+		return nil, fmt.Errorf("unable to build authorizer for Resource Manager API: %+v", err)
 	}
 
-	// Acquire an access token so we can inspect the claims
+	// Acquire an access token so we can inspect the claims.
 	token, err := authorizer.Token(ctx, &http.Request{})
 	if err != nil {
 		return nil, fmt.Errorf("could not acquire access token to parse claims: %+v", err)
@@ -47,7 +63,7 @@ func NewResourceManagerAccount(ctx context.Context, config auth.Credentials, sub
 		return nil, fmt.Errorf("parsing claims from access token: %+v", err)
 	}
 
-	authenticatedAsServicePrincipal := !strings.Contains(strings.ToLower(tokenClaims.Scopes), "openid")
+	authenticatedAsServicePrincipal := isServicePrincipal(tokenClaims)
 
 	clientId := tokenClaims.AppId
 	if clientId == "" {
@@ -57,9 +73,16 @@ func NewResourceManagerAccount(ctx context.Context, config auth.Credentials, sub
 
 	objectId := tokenClaims.ObjectId
 	if objectId == "" {
+		// Only request a Microsoft Graph token when the ARM token lacks the oid
+		// claim and an actual directory lookup is required.
+		graphAuthorizer, err := auth.NewAuthorizerFromCredentials(ctx, config, config.Environment.MicrosoftGraph)
+		if err != nil {
+			return nil, fmt.Errorf("unable to build authorizer for Microsoft Graph API: %+v", err)
+		}
+
 		if authenticatedAsServicePrincipal {
 			log.Printf("[DEBUG] Querying Microsoft Graph to discover authenticated service principal object ID because the `oid` claim was missing from the access token")
-			id, err := graph.ServicePrincipalObjectID(ctx, authorizer, config.Environment, config.ClientID)
+			id, err := graph.ServicePrincipalObjectID(ctx, graphAuthorizer, config.Environment, config.ClientID)
 			if err != nil {
 				return nil, fmt.Errorf("attempting to discover object ID for authenticated service principal with client ID %q: %+v", config.ClientID, err)
 			}
@@ -67,7 +90,7 @@ func NewResourceManagerAccount(ctx context.Context, config auth.Credentials, sub
 			objectId = *id
 		} else {
 			log.Printf("[DEBUG] Querying Microsoft Graph to discover authenticated user principal object ID because the `oid` claim was missing from the access token")
-			id, err := graph.UserPrincipalObjectID(ctx, authorizer, config.Environment)
+			id, err := graph.UserPrincipalObjectID(ctx, graphAuthorizer, config.Environment)
 			if err != nil {
 				return nil, fmt.Errorf("attempting to discover object ID for authenticated user principal: %+v", err)
 			}
